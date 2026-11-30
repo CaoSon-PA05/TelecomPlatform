@@ -190,3 +190,15 @@ body {
     *   Phát triển máy chủ Node.js/Python siêu nhẹ để ghi lại log kết nối và thực hiện chuyển hướng tức thì sang link ngụy trang đã cấu hình.
 4.  **Bước 4: Kiểm thử Tải & Tương Thích**
     *   Thực hiện chạy thử nghiệm với file dữ liệu sao kê thực tế dung lượng lên tới 50.000 dòng để tối ưu tốc độ kết xuất dữ liệu.
+
+---
+
+## 6. Quy Ước Làm Việc Với Claude (tiết kiệm token)
+
+*   **Phân tích CDR thuê bao:** dùng skill `/cdr-thue-bao <file|thư mục>` — chạy đúng engine JS của ứng dụng (`CellLacParser.parseFile` → `buildDerived` → `exportToExcel`) và xuất `<số>_export_all.xlsx`. Không tự viết lại logic phân tích, không dùng pipeline Python để ra báo cáo chính thức (Python chỉ để đối chiếu). Phân tích sao kê: `/fla-sao-ke`.
+*   **Engine thật là JS** (`cell-lac-parser.js`, `cdr-analyzer.js`). Nguồn dựng liên hệ duy nhất: `CellLacParser.buildContacts`.
+*   **Quy tắc nghiệp vụ đã thiết lập — KHÔNG tự coi là lỗi, KHÔNG tự sửa:**
+    *   Số liên hệ < 5 ký tự (đầu số dịch vụ 191, 5998, 9029…) bị loại khỏi bảng tần suất liên hệ → tổng tần suất có thể nhỏ hơn số bản ghi CDR. (Chi tiết: `EXPORT_REFERENCE_ANALYSIS.md`, mục `_S.contactsData`.)
+*   **Số liệu bất thường:** báo và hỏi người dùng trước khi sửa code. Chỉ đọc/sửa các file được nêu; không đọc cả dự án.
+*   **Báo cáo:** mặc định chỉ bảng tóm tắt + đường dẫn file ra, không phân tích dài nếu không được yêu cầu.
+*   **Môi trường:** máy chưa cài Node; có thể chạy JS bằng Electron của VS Code (`ELECTRON_RUN_AS_NODE=1 "<...>/Code.exe" script.js`). Python đã có pandas.

@@ -272,36 +272,9 @@ const CDRAnalyzer = (() => {
   }
 
   function _buildContactsData(records) {
-    const existing = _S.contactsData || {};
-    _S.contactsData = {};
-    records.forEach(r => {
-      const contact = r.target || r.source;
-      const sub     = r.subscriber;
-      const phone   = (contact && contact !== sub) ? contact : null;
-      if (!phone || phone.length < 5) return;
-
-      if (!_S.contactsData[phone]) {
-        _S.contactsData[phone] = {
-          count: 0, out: 0, in: 0, sms: 0,
-          zalo:  existing[phone]?.zalo  || '',
-          fb:    existing[phone]?.fb    || '',
-          tg:    existing[phone]?.tg    || '',
-          note:  existing[phone]?.note  || '',
-          firstSeen: null, lastSeen: null,
-        };
-      }
-      const c = _S.contactsData[phone];
-      c.count++;
-      const dir = (r.direction || '').toLowerCase();
-      const typ = (r.comm_type || '').toLowerCase();
-      if (dir.includes('đi') || dir === 'out' || dir === 'mo') c.out++;
-      if (dir.includes('đến') || dir === 'in'  || dir === 'mt') c.in++;
-      if (typ.includes('sms') || typ.includes('tin')) c.sms++;
-      if (r.timestamp) {
-        if (!c.firstSeen || r.timestamp < c.firstSeen) c.firstSeen = r.timestamp;
-        if (!c.lastSeen  || r.timestamp > c.lastSeen)  c.lastSeen  = r.timestamp;
-      }
-    });
+    // Dùng bộ dựng chung: xử lý đúng cuộc gọi ĐẾN/ĐI, chuẩn hoá số, ngày ISO
+    const owner = _S.subscriber?.phone || records[0]?.subscriber || '';
+    _S.contactsData = CellLacParser.buildContacts(records, owner, _S.contactsData);
   }
 
   function _buildLocationData(records) {
@@ -1202,7 +1175,7 @@ const CDRAnalyzer = (() => {
     let prevImsi = null;
 
     const sorted = [..._S.records].sort((a, b) =>
-      (a.timestamp || '').localeCompare(b.timestamp || '')
+      CellLacParser.tsKey(a.timestamp).localeCompare(CellLacParser.tsKey(b.timestamp))
     );
 
     sorted.forEach(r => {

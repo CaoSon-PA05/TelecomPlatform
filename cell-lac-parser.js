@@ -352,7 +352,9 @@ const CellLacParser = (() => {
     // 2. Score-based scan
     let bestScore = 0;
     let bestRow   = fixedHint ?? 0;
-    const scanLimit = Math.min(template.headerScanRows || 30, rows.length);
+    // Công văn có nhiều khối thông tin chủ thuê bao (đổi chủ / 2 chủ cạnh nhau) → header có thể
+    // nằm sâu hơn 30 dòng. Quét tối thiểu 150 dòng; lấy dòng ĐẦU TIÊN đạt điểm cao nhất.
+    const scanLimit = Math.min(Math.max(template.headerScanRows || 30, 150), rows.length);
 
     for (let i = 0; i < scanLimit; i++) {
       const s = scoreRow(i);
@@ -436,6 +438,16 @@ const CellLacParser = (() => {
   // VIETTEL PARSER
   // ═══════════════════════════════════════════════════════════════
 
+  function _viettelDirection(raw, src, tgt, owner) {
+    const d = String(raw || '').toLowerCase();
+    if (d.includes('đi') || d === 'out') return 'Đi';
+    if (d.includes('đến') || d === 'in') return 'Đến';
+    const o = _last9(owner), s = _last9(src), t = _last9(tgt);
+    if (o && s === o && t !== o) return 'Đi';
+    if (o && t === o && s !== o) return 'Đến';
+    return null;
+  }
+
   function parseViettel(rows, template) {
     // PII extraction từ fixed cells (indices match khi blankrows:true)
     const safeGet = (r, c) => getCell(rows[r] || [], c);
@@ -500,7 +512,10 @@ const CellLacParser = (() => {
         imei:      getCell(row, colMap.imei),
         province:  prov,
         comm_type: getCell(row, colMap.comm_type),
-        direction: getCell(row, colMap.direction),
+        // Cột "Direction" của Viettel là loại mạng (Nội mạng/Ngoại mạng), không phải hướng gọi
+        // → suy ra Đi/Đến từ số chủ; giữ nhãn gốc ở network_type.
+        direction: _viettelDirection(getCell(row, colMap.direction), getCell(row, colMap.source_number), getCell(row, colMap.target_number), pii.phone_raw),
+        network_type: getCell(row, colMap.direction),
         bts_name:  getCell(row, colMap.bts_address),
         lac:       lac,
         cell_id:   cell,
@@ -1056,33 +1071,85 @@ const CellLacParser = (() => {
   // EXCEL EXPORT — Multi-sheet workbook
   // ═══════════════════════════════════════════════════════════════
 
-  // ── Inline builders: dùng cho GTP path (không có pre-built data) ──
+  // ═══════════════════════════════════════════════════════════════
+  // SHARED CONTACT BUILDER (nguồn duy nhất cho tab Liên lạc / export / batch)
+  //  - Xác định số đối tác đúng cho CẢ cuộc gọi đi lẫn đến (so khớp 9 số cuối với số chủ)
+  //  - Chuẩn hoá số (84xxxxxxxxx / 9xxxxxxxx → 0xxxxxxxxx) để không tách đôi cùng 1 số
+  //  - firstSeen/lastSeen lưu dạng ISO 'YYYY-MM-DD HH:mm:ss' để so sánh/sắp xếp đúng
+  // ═══════════════════════════════════════════════════════════════
 
-  function _buildContactsInline(records, ownerPhone) {
+  function _last9(p) {
+    const d = String(p == null ? '' : p).replace(/\D/g, '');
+    return d.length >= 9 ? d.slice(-9) : d;
+  }
+
+  function normalizeContactPhone(p) {
+    const raw = String(p == null ? '' : p).trim();
+    const d = raw.replace(/\D/g, '');
+    if (!d || d.length !== raw.replace(/[\s.\-+()]/g, '').length) return raw; // có chữ (hex/brandname) → giữ nguyên
+    if (/^84\d{9,10}$/.test(d)) return '0' + d.slice(2);
+    if (/^00 ?84\d{9,10}$/.test(d)) return '0' + d.slice(4);
+    if (/^[1-9]\d{8}$/.test(d)) return '0' + d;
+    return d;
+  }
+
+  function tsKey(ts) {
+    const s = String(ts || '').trim();
+    const pad = n => String(n).padStart(2, '0');
+    let m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+    if (m) return `${m[3]}-${pad(m[2])}-${pad(m[1])} ${pad(m[4] || 0)}:${m[5] || '00'}:${m[6] || '00'}`;
+    m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+    if (m) return `${m[1]}-${m[2]}-${m[3]} ${pad(m[4] || 0)}:${m[5] || '00'}:${m[6] || '00'}`;
+    return '';
+  }
+
+  function resolveContact(r, ownerPhone) {
+    const o = _last9(ownerPhone || r.subscriber);
+    const s = _last9(r.source), t = _last9(r.target);
+    let phone = null, dir = null;
+    if (o && s === o && t !== o)      { phone = r.target;  dir = 'out'; }
+    else if (o && t === o && s !== o) { phone = r.source;  dir = 'in';  }
+    else if (o && s === o && t === o) { return null; }
+    else                              { phone = r.target || r.source; }
+    const d = String(r.direction || '').toLowerCase();
+    if (d.includes('đi') || d === 'out' || d === 'mo') dir = 'out';
+    else if (d.includes('đến') || d === 'in' || d === 'mt') dir = 'in';
+    return phone ? { phone, dir } : null;
+  }
+
+  function buildContacts(records, ownerPhone, existing) {
+    const prev = existing || {};
     const contacts = {};
-    records.forEach(r => {
-      const sub   = r.subscriber || ownerPhone;
-      const phone = (r.target && r.target !== sub) ? r.target
-                  : (r.source && r.source !== sub) ? r.source : null;
-      if (!phone || phone.length < 5) return;
+    (records || []).forEach(r => {
+      const rc = resolveContact(r, ownerPhone);
+      if (!rc) return;
+      const phone = normalizeContactPhone(rc.phone);
+      if (!phone || phone.length < 5) return; // CHỦ ĐÍCH: bỏ đầu số dịch vụ ngắn (<5 ký tự: 191, 5998, 9029...) khỏi bảng tần suất
       if (!contacts[phone]) {
+        const old = prev[phone] || {};
         contacts[phone] = { count: 0, out: 0, in: 0, sms: 0,
-                            zalo: '', fb: '', tg: '', note: '',
+                            zalo: old.zalo || '', fb: old.fb || '', tg: old.tg || '', note: old.note || '',
                             firstSeen: null, lastSeen: null };
       }
-      const c   = contacts[phone];
-      const dir = (r.direction || '').toLowerCase();
-      const typ = (r.comm_type || '').toLowerCase();
+      const c = contacts[phone];
       c.count++;
-      if (dir.includes('đi') || dir === 'out' || dir === 'mo') c.out++;
-      if (dir.includes('đến') || dir === 'in'  || dir === 'mt') c.in++;
+      if (rc.dir === 'out') c.out++;
+      else if (rc.dir === 'in') c.in++;
+      const typ = String(r.comm_type || '').toLowerCase();
       if (typ.includes('sms') || typ.includes('tin')) c.sms++;
-      if (r.timestamp) {
-        if (!c.firstSeen || r.timestamp < c.firstSeen) c.firstSeen = r.timestamp;
-        if (!c.lastSeen  || r.timestamp > c.lastSeen)  c.lastSeen  = r.timestamp;
+      const k = tsKey(r.timestamp);
+      if (k) {
+        if (!c.firstSeen || k < c.firstSeen) c.firstSeen = k;
+        if (!c.lastSeen  || k > c.lastSeen)  c.lastSeen  = k;
       }
     });
     return contacts;
+  }
+
+  // ── Inline builders: dùng cho GTP path (không có pre-built data) ──
+
+  function _buildContactsInline(records, ownerPhone) {
+    return buildContacts(records, ownerPhone);
   }
 
   function _buildImeiInline(records) {
@@ -1119,8 +1186,9 @@ const CellLacParser = (() => {
 
   // Tính khoảng thời gian sử dụng từng IMEI từ records
   function _computeImeiPeriods(records) {
+    // Sắp theo ISO (dd/mm/yyyy dạng chuỗi sẽ sắp sai theo ngày thay vì theo thời gian)
     const sorted = (records || []).filter(r => r.imei && r.timestamp)
-                    .sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)));
+                    .sort((a, b) => tsKey(a.timestamp).localeCompare(tsKey(b.timestamp)));
     const map = {};
     sorted.forEach(r => {
       if (!map[r.imei]) map[r.imei] = { first: r.timestamp, last: r.timestamp };
@@ -1453,7 +1521,6 @@ const CellLacParser = (() => {
 
   function buildDerived(records, pii, carrierName) {
     const imeiData     = {};
-    const contactsData = {};
     const locationData = {};
 
     (records || []).forEach(r => {
@@ -1464,28 +1531,6 @@ const CellLacParser = (() => {
           imeiData[imei] = { count: 0, valid: /^\d{15}$/.test(imei), model: '', note: '' };
         }
         imeiData[imei].count++;
-      }
-
-      // contactsData
-      const contact = r.target || r.source;
-      const sub     = r.subscriber;
-      const phone   = (contact && contact !== sub) ? contact : null;
-      if (phone && phone.length >= 5) {
-        if (!contactsData[phone]) {
-          contactsData[phone] = { count: 0, out: 0, in: 0, sms: 0,
-            zalo: '', fb: '', tg: '', note: '', firstSeen: null, lastSeen: null };
-        }
-        const c   = contactsData[phone];
-        const dir = (r.direction || '').toLowerCase();
-        const typ = (r.comm_type || '').toLowerCase();
-        c.count++;
-        if (dir.includes('đi') || dir === 'out' || dir === 'mo') c.out++;
-        if (dir.includes('đến') || dir === 'in'  || dir === 'mt') c.in++;
-        if (typ.includes('sms') || typ.includes('tin')) c.sms++;
-        if (r.timestamp) {
-          if (!c.firstSeen || r.timestamp < c.firstSeen) c.firstSeen = r.timestamp;
-          if (!c.lastSeen  || r.timestamp > c.lastSeen)  c.lastSeen  = r.timestamp;
-        }
       }
 
       // locationData
@@ -1519,6 +1564,7 @@ const CellLacParser = (() => {
       report_to:   p.report_to      || '',
     };
 
+    const contactsData = buildContacts(records, subscriber.phone);
     return { imeiData, contactsData, locationData, subscriber };
   }
 
@@ -1536,6 +1582,9 @@ const CellLacParser = (() => {
     detectCarrier: (wb) => detectCarrier(wb),
     detectFormat:  (wb) => detectFormat(wb),
     buildDerived,
+    buildContacts,
+    normalizeContactPhone,
+    tsKey,
     toGtpFormat,
     exportToExcel,
     downloadExcel,

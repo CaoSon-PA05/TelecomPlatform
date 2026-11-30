@@ -81,6 +81,12 @@
 ```
 { [phone]: { count, out, in, sms, zalo, fb, tg, note, firstSeen, lastSeen } }
 ```
+> Nguồn dựng duy nhất: `CellLacParser.buildContacts(records, ownerPhone, existing)` (dùng bởi `cdr-analyzer.js`, `buildDerived`/batch và GTP inline).
+> Quy tắc nghiệp vụ (thiết lập chủ đích):
+> - **Số liên hệ có < 5 ký tự (đầu số dịch vụ ngắn: 191, 5998, 9029…) KHÔNG đưa vào bảng tần suất** → tổng `count` có thể nhỏ hơn số bản ghi CDR.
+> - Số đối tác = bên còn lại so với số chủ (so khớp 9 số cuối), nên cuộc gọi ĐẾN và ĐI đều được tính; chiều Đi/Đến suy ra từ số chủ (cột Direction của Viettel chỉ là loại mạng, lưu ở `network_type`).
+> - Số được chuẩn hoá về dạng `0xxxxxxxxx` (84…/9 chữ số → 0…); chuỗi có chữ (brandname) giữ nguyên.
+> - `firstSeen`/`lastSeen` lưu dạng ISO `YYYY-MM-DD HH:mm:ss` (dùng cho lọc ngày và sắp xếp).
 
 ### `_S.imeiData` / `parseResult._imei`
 ```
