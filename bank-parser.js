@@ -259,29 +259,75 @@ const BankParser = (() => {
   }
 
   // ─── BIDV PARSER ─────────────────────────────────────────────────────────────
-  // Columns (0-indexed): 0=empty, 1=STT, 2=Date, 3=EffDate, 4=Code,
-  //   5=Debit, 6=Credit, 7=Balance, 8=SeqNo, 9=TellerID, 10=Branch, 11=Desc, 12=Ref
+  // Real-file audit (2026-11-04, a real BIDV account statement, ~2400 real
+  // transactions) found the real layout has NO leading blank column — STT is
+  // column 0 — and a single combined VN(EN) header row, not two; both
+  // differ from the previously assumed "0=empty,1=STT...,11=Desc" shape and
+  // meant every row's STT check (`r[1]`) was actually reading the date
+  // column, so 100% of rows were silently rejected and the file fell
+  // through to the generic parser, losing bankName/accountNumber and never
+  // extracting a counterparty at all (desc-regex ran on the wrong column,
+  // even conceptually: this real template, unlike whichever older template
+  // justified the regex, carries its own dedicated "Tài khoản/Tên/Ngân hàng
+  // đối ứng" columns outright). Columns below are found by header keyword
+  // (not fixed positions) so both the old desc-regex template (if it only
+  // ever lacked those 3 dedicated columns) and this real one parse
+  // correctly from one function.
+  //
+  // Also confirmed on the real file: BIDV's own export tool inserts a
+  // stray literal space into long cell values at an arbitrary position —
+  // e.g. the date "29/07/2025 17:16:02" is stored as literal text
+  // "29/07/20 25 17:16:02", and the counterparty account "0392583478" as
+  // "03925834 78" — a text-wrap artifact, not real data. Stripped below for
+  // every digit/code field this is confirmed to hit; left alone for free
+  // text (names) where blindly removing all whitespace would corrupt real
+  // multi-word content and no corruption was observed in the real sample.
 
   function parseBIDV(rows) {
     let accountNumber = '';
-    let headerIdx = findRow(rows, ['ngay giao dich', 'phat sinh'], 25);
-    if (headerIdx < 0) headerIdx = findRow(rows, ['trans.date', 'debit'], 25);
+    let headerIdx = findRow(rows, ['ngay giao dich', 'phat sinh'], 30);
+    if (headerIdx < 0) headerIdx = findRow(rows, ['trans.date', 'debit'], 30);
+    if (headerIdx < 0) return [];
 
-    // Extract account number
-    for (let i = 0; i < Math.min(20, rows.length); i++) {
+    // Extract account number — the real cell carries the label AND the
+    // number together (e.g. "Số tài khoản/ Account No:        1234567890"),
+    // not the number alone in its own cell, so match the digit run
+    // anywhere in the cell text rather than requiring the whole cell to be
+    // only digits.
+    for (let i = 0; i < Math.min(25, rows.length) && !accountNumber; i++) {
       const rn = rowNorm(rows[i]);
       if (rn.includes('so tai khoan') && !rn.includes('doi ung')) {
         for (let j = 0; j < rows[i].length; j++) {
-          const v = cellStr(rows[i][j]);
-          if (/^\d{6,}$/.test(v)) { accountNumber = v; break; }
+          const v = cellStr(rows[i][j]).replace(/\s+/g, '');
+          const m = v.match(/(\d{6,})/);
+          if (m) { accountNumber = m[1]; break; }
         }
       }
     }
 
-    if (headerIdx < 0) return [];
+    const hdrCells = (rows[headerIdx] || []).map(c => normalizeStr(cellStr(c)));
+    const findCol = (...kws) => hdrCells.findIndex(h => kws.some(kw => h.includes(kw)));
+    const fStt    = findCol('stt');
+    const fDate   = findCol('ngay giao dich', 'trans date');
+    const fDebit  = findCol('phat sinh no', 'debit');
+    const fCredit = findCol('phat sinh co', 'credit');
+    const fBal    = findCol('so du', 'balance');
+    const fDesc   = findCol('dien giai', 'description');
+    const fCpAcct = findCol('tai khoan doi ung', 'ondent account');
+    const fCpName = findCol('ten doi ung', 'ondent name');
+    const fCpBank = findCol('ngan hang doi ung', 'ondent bank');
 
-    // Skip bilingual header + opening balance rows
-    let dataStart = headerIdx + 2;
+    const cStt    = fStt    >= 0 ? fStt    : 1;
+    const cDate   = fDate   >= 0 ? fDate   : 2;
+    const cDebit  = fDebit  >= 0 ? fDebit  : 5;
+    const cCredit = fCredit >= 0 ? fCredit : 6;
+    const cBal    = fBal    >= 0 ? fBal    : 7;
+    const cDesc   = fDesc   >= 0 ? fDesc   : 11;
+    const hasCpCols = fCpAcct >= 0 || fCpName >= 0;
+
+    // Single combined header row on the real file (see note above) — data
+    // starts on the very next row, then skip the opening-balance row if present.
+    let dataStart = headerIdx + 1;
     while (dataStart < rows.length) {
       const n = rowNorm(rows[dataStart]);
       if (n.includes('so du dau ky') || n.includes('opening balance')) dataStart++;
@@ -291,31 +337,56 @@ const BankParser = (() => {
     const txs = [];
     for (let i = dataStart; i < rows.length; i++) {
       const r = rows[i];
-      const stt = cellStr(r[1]);
+      if (!r || r.every(c => !c)) continue;
+      const stt = cellStr(r[cStt]);
       if (!stt || !/^\d+$/.test(stt)) continue;
 
-      const debit  = parseAmount(r[5]);
-      const credit = parseAmount(r[6]);
+      const debit  = parseAmount(r[cDebit]);
+      const credit = parseAmount(r[cCredit]);
       if (debit === 0 && credit === 0) continue;
 
       const txType = credit > 0 ? 'IN' : 'OUT';
       const amount = credit > 0 ? credit : debit;
-      const desc   = cellStr(r[11]);
+      const desc   = cellStr(r[cDesc]);
 
-      // Extract counterparty from BIDV description: "3750313384 NGUYEN TUYET LINH Ch..."
-      let cpAcc = null, cpName = null;
-      const dm = desc.match(/^(\d{6,})\s+([A-Z][A-Z\s]{2,40})\s/);
-      if (dm) { cpAcc = dm[1]; cpName = dm[2].trim(); }
+      let cpAcc = null, cpName = null, cpBank = null;
+      if (hasCpCols) {
+        cpAcc  = fCpAcct >= 0 ? (cellStr(r[fCpAcct]).replace(/\s+/g, '') || null) : null;
+        cpName = fCpName >= 0 ? (cellStr(r[fCpName]) || null) : null;
+        cpBank = fCpBank >= 0 ? (cellStr(r[fCpBank]) || null) : null;
+      } else {
+        // Legacy fallback — extract counterparty from BIDV description:
+        // "3750313384 NGUYEN TUYET LINH Ch..." (only used when the file has
+        // no dedicated counterparty columns at all).
+        const dm = desc.match(/^(\d{6,})\s+([A-Z][A-Z\s]{2,40})\s/);
+        if (dm) { cpAcc = dm[1]; cpName = dm[2].trim(); }
+      }
 
       txs.push(makeTx({
         id: stt,
-        date: parseDate(r[2]),
+        date: bidvParseDate(r[cDate]),
         amount, description: desc, accountNumber,
         counterpartyAccount: cpAcc, counterpartyName: cpName,
-        bankName: 'BIDV', txType, balance: r[7],
+        bankName: 'BIDV', txType, balance: r[cBal],
+        counterpartyBankName: cpBank,
       }));
     }
     return txs;
+  }
+
+  // BIDV-specific date parser — strips the stray text-wrap space (see note
+  // above) and parses positionally (date digits immediately followed by
+  // time digits, since the natural date/time separator space is stripped
+  // right along with the artifact spaces — this is unambiguous because the
+  // year is always exactly 4 digits). Falls back to the generic parseDate()
+  // for any value that doesn't match this bank's specific artifact shape.
+  function bidvParseDate(v) {
+    const collapsed = cellStr(v).replace(/\s+/g, '');
+    let m = collapsed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(\d{2}):(\d{2}):(\d{2})$/);
+    if (m) return `${p2(m[1])}/${p2(m[2])}/${m[3]} ${m[4]}:${m[5]}:${m[6]}`;
+    m = collapsed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (m) return `${p2(m[1])}/${p2(m[2])}/${m[3]} 00:00:00`;
+    return parseDate(v);
   }
 
   // ─── VIETCOMBANK PARSER ──────────────────────────────────────────────────────
@@ -336,7 +407,10 @@ const BankParser = (() => {
       if (!accountNumber) accountNumber = cellStr(r[2]);
 
       // Date field may be multi-line "date\ndocNo\nUser"
-      const dateRaw = cellStr(r[1]).split('\n')[0].trim();
+      let dateRaw = cellStr(r[1]).split('\n')[0].trim();
+      // Variant "YYYYMMDD.<docNo>.<user>" (e.g. 20240125.9701.9862197016)
+      const compact = dateRaw.match(/^(\d{4})(\d{2})(\d{2})\./);
+      if (compact) dateRaw = `${compact[3]}/${compact[2]}/${compact[1]}`;
       const debit  = parseAmount(r[4]);
       const credit = parseAmount(r[5]);
       if (debit === 0 && credit === 0) continue;
